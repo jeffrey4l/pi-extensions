@@ -41,11 +41,24 @@ cp extensions/time-context.ts ~/.pi/agent/extensions/
   2. `~/.pi/agent/auth.json` 的 `lengjing.key`（`/login` 写入）
   3. `~/.pi/agent/models.json` 的 `providers.lengjing.apiKey`
 - **触发时机**：pi 启动、`pi update --models`、打开 `/model` 各刷新一次。
+- **同时以静态 `models` 注册**：上次成功的列表（缓存文件）会作为静态 models 传给
+  `registerProvider`，原因见下。
 - **离线/探测环境兜底**：成功拉到的列表写到 `~/.pi/agent/lengjing-models.cache.json`（0600），
-  fetch 失败（超时 8s、DNS/代理不通、`/models` 非 200）时退回这份缓存。
-  **这条是必需的**：Orca 的模型探测是在它自己拼的环境里跑 `pi --list-models` 子进程，
-  网络/代理策略和交互式 pi 不一定一致；探测失败时若直接抛错，provider 会带着 0 个模型
-  注册，Orca 的 `/model` 里就只剩内置的 provider（现象：只看到 `opencode-go`）。
+  fetch 失败（超时 8s、DNS/代理不通、`/models` 非 200）时退回这份缓存；缓存完全没有时才抛错。
+
+两个坑（都是实打实踩过的）：
+
+1. **Orca 的模型探测是 `pi --list-models` 子进程**，跑在它自己拼的环境里，网络/代理策略和
+   交互式 pi 不一定一致。直接抛错时 provider 会带着 0 个模型注册，于是只剩内置 provider
+   （现象：Orca 的 `/model` 里只有 `opencode-go`）。所以必须有磁盘缓存兜底。
+2. **`pi --mode rpc` 的 `get_available_models` 是同步返回的**：扩展的 `refreshModels` 还没
+   跑完时这个 provider 一个模型都没有。Orca 图形聊天就是用这条 RPC 取模型列表、并把它
+   当权威（`listingNamesConfiguredModel`），会把自动发现的结果盖掉。所以缓存列表必须以
+   **静态 `models`** 再注册一次，列表从第一帧就在。验证：
+   `printf '%s\n' '{"type":"get_available_models"}' | pi --mode rpc --no-session --no-tools --no-skills`
+   应当立即就能数到 `lengjing` 的模型。
+3. **`claude-*` 型号在这个网关上是废的**（只允许 Claude Code CLI/Desktop，其余 403），
+   想从列表里去掉可在 `EXCLUDE_ID` 里加 `/^claude-/`。
 - **过滤**：只保留 `supported_endpoint_types` 含 `openai` 的条目，并排除
   `seedream / seedance / image / tts / asr / embed / rerank / video …` 等非 chat 模型。
 - **兜底表**：`CONTEXT_WINDOWS`（按 id 正则匹配上下文长度）、`IMAGE_MODELS`（哪些算多模态）。
