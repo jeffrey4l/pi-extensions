@@ -156,10 +156,19 @@ async function fetchModels(apiKey: string, signal?: AbortSignal): Promise<Discov
 }
 
 export default function (pi: ExtensionAPI) {
+  // 关键：除了 refreshModels（异步），还把上次成功的列表当**静态** models 传进去。
+  //
+  // 为什么：`pi --mode rpc` 的 `get_available_models` 是同步返回的，扩展里异步的
+  // refreshModels 还没跑完时，这个 provider 就带着 0 个模型 → 结果里看不到 lengjing。
+  // Orca 的 pi 图形聊天正好用这条 RPC 拿模型列表（modelCatalog 的 live listing），
+  // 它又把“会话报的列表”当作权威，于是缓存的/自动发现的型号全被这份空列表盖掉，
+  // 现象就是 Orca 的 /model 里只剩 opencode-go。静态 models 让列表从第一帧就存在。
+  const cached = readCache();
   pi.registerProvider("lengjing", {
     name: "Lengjing",
     baseUrl: BASE_URL,
     api: "openai-completions",
+    ...(cached.length > 0 ? { models: cached } : {}),
     async refreshModels({ signal }: { signal?: AbortSignal }) {
       const apiKey = resolveApiKey();
       if (!apiKey) throw new Error("lengjing: no API key (set LENGJING_API_KEY, or /login)");
