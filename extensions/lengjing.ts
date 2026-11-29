@@ -12,16 +12,24 @@
  *   3. ~/.pi/agent/models.json 里 lengjing.apiKey
  *
  * 生效：放进 ~/.pi/agent/extensions/ 后重启 pi，或在会话里 /reload。
- * 刷新：启动时、`pi update --models`、打开 /model 都会触发一次发现；离线时拿不到列表。
+ * 刷新：启动时、`pi update --models`、打开 /model 都会触发一次发现。
+ *
+ * 离线/探测环境不通时：成功拉到的列表会写进 `~/.pi/agent/lengjing-models.cache.json`，
+ * 之后 fetch 失败就退回这份缓存。这一条是必需的 —— Orca 的模型探测（`pi --list-models`）
+ * 是在它自己拼的环境里跑的子进程，网络/代理策略和交互式 pi 不一定一致，探测失败时若直接
+ * 抛错，Orca 的 /model 里就只剩内置 provider，看起来像"lengjing 没配"。
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const BASE_URL = "https://ai.yingjicloudtech.cn/v1";
-const AGENT_DIR = process.env.PI_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+const AGENT_DIR =
+  process.env.PI_CODING_AGENT_DIR ?? process.env.PI_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+const CACHE_FILE = join(AGENT_DIR, "lengjing-models.cache.json");
+const FETCH_TIMEOUT_MS = 8000;
 
 // 从本地配置文件里取秘钥，避免把 key 写进扩展源码
 function readCredential(file: string, pick: (json: any) => unknown): string | undefined {
@@ -81,6 +89,72 @@ function contextWindowFor(id: string): number {
   return DEFAULT_CONTEXT_WINDOW;
 }
 
+type DiscoveredModel = {
+  id: string;
+  name: string;
+  reasoning: boolean;
+  input: Array<"text" | "image">;
+  cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  contextWindow: number;
+  maxTokens: number;
+};
+
+function toModel(id: string): DiscoveredModel {
+  return {
+    id,
+    name: id,
+    reasoning: true,
+    input: inputFor(id),
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: contextWindowFor(id),
+    maxTokens: MAX_TOKENS,
+  };
+}
+
+function readCache(): DiscoveredModel[] {
+  try {
+    const cached = JSON.parse(readFileSync(CACHE_FILE, "utf8")) as { models?: unknown };
+    if (!Array.isArray(cached?.models)) return [];
+    return cached.models.filter((m): m is DiscoveredModel => typeof m?.id === "string" && m.id.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function writeCache(models: DiscoveredModel[]): void {
+  try {
+    writeFileSync(CACHE_FILE, `${JSON.stringify({ fetchedAt: new Date().toISOString(), models }, null, 2)}\n`, {
+      mode: 0o600,
+    });
+  } catch {
+    // 缓存写不进去不影响本次结果
+  }
+}
+
+async function fetchModels(apiKey: string, signal?: AbortSignal): Promise<DiscoveredModel[]> {
+  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const response = await fetch(`${BASE_URL}/models`, {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    headers: { Authorization: `Bearer ${apiKey}` },
+  });
+  if (!response.ok) throw new Error(`lengjing /models ${response.status}`);
+
+  const { data } = (await response.json()) as { data?: EndpointEntry[] };
+  const seen = new Set<string>();
+  const models: DiscoveredModel[] = [];
+  for (const entry of data ?? []) {
+    const id = entry.id;
+    if (!id || seen.has(id)) continue;
+    // 只保留声明支持 openai 协议、且看起来是 chat 的模型
+    if (!entry.supported_endpoint_types?.includes("openai")) continue;
+    if (EXCLUDE_ID.test(id)) continue;
+    seen.add(id);
+    models.push(toModel(id));
+  }
+  models.sort((a, b) => a.id.localeCompare(b.id));
+  return models;
+}
+
 export default function (pi: ExtensionAPI) {
   pi.registerProvider("lengjing", {
     name: "Lengjing",
@@ -89,34 +163,16 @@ export default function (pi: ExtensionAPI) {
     async refreshModels({ signal }: { signal?: AbortSignal }) {
       const apiKey = resolveApiKey();
       if (!apiKey) throw new Error("lengjing: no API key (set LENGJING_API_KEY, or /login)");
-      const response = await fetch(`${BASE_URL}/models`, {
-        signal: signal ?? undefined,
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
-      if (!response.ok) throw new Error(`lengjing /models ${response.status}`);
-
-      const { data } = (await response.json()) as { data?: EndpointEntry[] };
-      const seen = new Set<string>();
-      const models = [];
-      for (const entry of data ?? []) {
-        const id = entry.id;
-        if (!id || seen.has(id)) continue;
-        // 只保留声明支持 openai 协议、且看起来是 chat 的模型
-        if (!entry.supported_endpoint_types?.includes("openai")) continue;
-        if (EXCLUDE_ID.test(id)) continue;
-        seen.add(id);
-        models.push({
-          id,
-          name: id,
-          reasoning: true,
-          input: inputFor(id),
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: contextWindowFor(id),
-          maxTokens: MAX_TOKENS,
-        });
+      try {
+        const models = await fetchModels(apiKey, signal);
+        if (models.length > 0) writeCache(models);
+        return models;
+      } catch (error) {
+        // 探测/离线环境下拿不到列表时退回上次成功的结果，避免整个 provider 从 /model 里消失
+        const cached = readCache();
+        if (cached.length > 0) return cached;
+        throw error;
       }
-      models.sort((a, b) => a.id.localeCompare(b.id));
-      return models;
     },
   });
 }

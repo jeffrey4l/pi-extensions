@@ -40,7 +40,12 @@ cp extensions/time-context.ts ~/.pi/agent/extensions/
   1. 环境变量 `LENGJING_API_KEY`
   2. `~/.pi/agent/auth.json` 的 `lengjing.key`（`/login` 写入）
   3. `~/.pi/agent/models.json` 的 `providers.lengjing.apiKey`
-- **触发时机**：pi 启动、`pi update --models`、打开 `/model` 各刷新一次（离线时拿不到列表）。
+- **触发时机**：pi 启动、`pi update --models`、打开 `/model` 各刷新一次。
+- **离线/探测环境兜底**：成功拉到的列表写到 `~/.pi/agent/lengjing-models.cache.json`（0600），
+  fetch 失败（超时 8s、DNS/代理不通、`/models` 非 200）时退回这份缓存。
+  **这条是必需的**：Orca 的模型探测是在它自己拼的环境里跑 `pi --list-models` 子进程，
+  网络/代理策略和交互式 pi 不一定一致；探测失败时若直接抛错，provider 会带着 0 个模型
+  注册，Orca 的 `/model` 里就只剩内置的 provider（现象：只看到 `opencode-go`）。
 - **过滤**：只保留 `supported_endpoint_types` 含 `openai` 的条目，并排除
   `seedream / seedance / image / tts / asr / embed / rerank / video …` 等非 chat 模型。
 - **兜底表**：`CONTEXT_WINDOWS`（按 id 正则匹配上下文长度）、`IMAGE_MODELS`（哪些算多模态）。
