@@ -6,6 +6,7 @@
 | 扩展 | 一句话作用 |
 |---|---|
 | [`extensions/lengjing.ts`](extensions/lengjing.ts) | 注册 `lengjing` provider，从 OpenAI 兼容的 `/v1/models` 自动发现模型 |
+| [`extensions/chutes.ts`](extensions/chutes.ts) | 注册 `chutes` provider，从 Chutes 的 `/v1/models` 自动发现模型 |
 | [`extensions/time-context.ts`](extensions/time-context.ts) | 间隔很久后的新消息，自动在末尾追加当前绝对时间 |
 | [`extensions/window-title.ts`](extensions/window-title.ts) | 接管终端窗口标题，格式自定 |
 
@@ -63,6 +64,26 @@ cp extensions/time-context.ts ~/.pi/agent/extensions/
   `seedream / seedance / image / tts / asr / embed / rerank / video …` 等非 chat 模型。
 - **兜底表**：`CONTEXT_WINDOWS`（按 id 正则匹配上下文长度）、`IMAGE_MODELS`（哪些算多模态）。
   `/v1/models` 新增模型时，命中不了兜底表就走默认值（131072 / 纯文本），按需往表里加一行。
+
+### chutes.ts — Chutes AI（自动发现模型）
+
+[Chutes](https://chutes.ai) 的推理网关 `https://llm.chutes.ai/v1` 是 OpenAI 兼容的，模型目录
+（TEE 模型上下架）会变，且 `/v1/models` 已经直接返回了 pi 需要的全部元数据，所以同样做成
+带 `refreshModels` 的动态 provider，不需要手写静态 `models.json`。
+
+- **provider id**：`chutes`，baseURL `https://llm.chutes.ai/v1`，api `openai-completions`
+- **凭据**（按顺序，不硬编码在源码里）：
+  1. 环境变量 `CHUTES_API_KEY`
+  2. `~/.pi/agent/auth.json` 的 `chutes.key`（`/login chutes` 写入，key 格式 `cpk_...`，在 https://chutes.ai/app/api 生成）
+  3. `~/.pi/agent/models.json` 的 `providers.chutes.apiKey`
+- **字段映射**：`pricing.prompt / completion / input_cache_read`（USD / 百万 token）→ `cost`；
+  `max_model_len ?? context_length` → `contextWindow`；`max_output_length` → `maxTokens`；
+  `input_modalities` 含 `image` → 多模态；`supported_features` 含 `reasoning` 才标 reasoning。
+- **thinking 开关**：compat 用 `thinkingFormat: "chat-template"` + `chat_template_kwargs.thinking`
+  （Chutes 文档的 thinking 控制方式，开/关都显式传，避免默认开思考的模板关不掉）。
+- **缓存与静态注册兜底**：同 `lengjing.ts`，结果缓存到 `~/.pi/agent/chutes-models.cache.json`，
+  既作静态 `models` 注册，也在 fetch 失败时回退。
+- **过滤**：只保留 `output_modalities` 含 `text` 的 chat 模型，排除 embed/rerank/tts/audio/image/video 类。
 
 ### time-context.ts — 时间上下文自动追加
 
